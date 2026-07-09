@@ -9,15 +9,17 @@ and downloading files from a phone or any device on the network.
 
 ## Status
 
-**Part 1 complete: project skeleton + drive detection.**
+**Part 1.5 complete: network state detection.**
 
 - [x] Part 1 — Project skeleton + drive detection
+- [x] Part 1.5 — Network state detection
 - [ ] Part 2 — SafePathResolver + directory listing
 - [ ] Part 3 — Download (streaming + Range) and zip
 - [ ] Part 4 — Upload (chunked + resumable), mkdir, delete, rename
 - [ ] Part 5 — Auth (single user, JWT)
 - [ ] Part 6 — React frontend
 - [ ] Part 7 — Windows service + packaging
+- [ ] Part 8 — Expiring share links (read-only, HMAC-signed, depends on Parts 3 & 5)
 
 ## Project structure
 
@@ -69,6 +71,18 @@ Detection logic (`DriveLocator`, polled every 10 seconds):
 If no drive matches, the app holds no root and all file APIs (added in later parts) will
 respond `503` with `{"status":"STORAGE_OFFLINE"}`.
 
+## Network detection
+
+The HTTP server always starts regardless of network availability — network being down is a
+reportable state, never a startup blocker. `NetworkMonitor` runs on the same 10-second poll
+as `DriveLocator` (one scheduler, two checks):
+
+1. Enumerate network interfaces.
+2. An interface counts as usable if it's up, not loopback, not virtual, and has at least one
+   non-link-local address — if any such interface exists, network is `ONLINE`.
+3. Of those interfaces' addresses, only IPv4 site-local ones (private LAN ranges) are
+   surfaced as `hostAddresses` — the addresses a phone on the same LAN can actually browse to.
+
 ## Configuration
 
 `backend/src/main/resources/application.yml`:
@@ -84,7 +98,7 @@ storage:
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/api/status` | `{"storage": "ONLINE"\|"OFFLINE", "rootLabel", "freeSpaceBytes", "totalSpaceBytes"}`. Always `200`. |
+| GET | `/api/status` | `{"storage": "ONLINE"\|"OFFLINE", "network": "ONLINE"\|"OFFLINE", "hostAddresses": [...], "rootLabel", "freeSpaceBytes", "totalSpaceBytes"}`. Always `200`. Storage fields are `null` when storage is offline; network fields are always populated. |
 | GET | `/actuator/health` | Spring Boot health check. |
 
 More endpoints are added in later parts (see status checklist above).
@@ -97,10 +111,22 @@ mvn test
 ```
 
 `DriveLocator` is tested against JUnit temp directories via a fake `RootDirectoryProvider`
-and `VolumeLabelResolver` (no real drive needed). `StatusController` is tested with MockMvc
-for both the online and offline branches.
+and `VolumeLabelResolver` (no real drive needed). `NetworkMonitor` is tested via a fake
+`NetworkInterfaceProvider` covering up/down, loopback, virtual, link-local-only, and
+site-local-vs-public address scenarios. `StatusController` is tested with MockMvc across all
+four storage × network combinations.
 
 ## Security design
 
 Not yet applicable — file APIs and `SafePathResolver` land in Part 2. This section will be
 expanded with the full threat model once path handling exists.
+
+## Roadmap notes
+
+**Part 8 — Expiring share links** (after Part 7; depends on Part 3's streaming downloads and
+Part 5's auth): authenticated `POST /api/share` issues a signed, read-only HMAC token
+(path + expiry + random ID, no server-side session needed to validate); `GET /share/{token}`
+is a public page serving the file/folder through the same Range-enabled download pipeline,
+with paths still going through `SafePathResolver`; tokens can never authorize writes;
+`DELETE /api/share/{tokenId}` revokes via a denylist persisted alongside the app; HMAC secret
+is separate from the JWT secret.

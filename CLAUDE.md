@@ -60,8 +60,24 @@ personal-cloud-storage-service/
 - When no drive is found: all file APIs (from Part 2 onward) return HTTP 503 with body
   `{"status":"STORAGE_OFFLINE"}`. The app must never crash from a missing/unplugged drive,
   including mid-download `IOException`s (catch, log at INFO, move on).
-- `GET /api/status` → `{"storage":"ONLINE"|"OFFLINE","rootLabel":...,"freeSpaceBytes":...,"totalSpaceBytes":...}`.
-  Always 200 (this endpoint describes state, it doesn't 503).
+- `GET /api/status` → `{"storage":"ONLINE"|"OFFLINE","network":"ONLINE"|"OFFLINE","hostAddresses":[...],"rootLabel":...,"freeSpaceBytes":...,"totalSpaceBytes":...}`.
+  Always 200 (this endpoint describes state, it doesn't 503). Storage fields null when
+  storage offline; network fields always populated.
+
+## Network detection (implemented in Part 1.5)
+
+- The HTTP server always starts regardless of network availability — network down is a
+  reportable state, never a startup blocker or a reason to exit/delay binding.
+- `NetworkMonitor` (package `network`) determines state via an injectable
+  `NetworkInterfaceProvider` wrapping `NetworkInterface.getNetworkInterfaces()`. An interface
+  is usable if up, non-loopback, non-virtual, with ≥1 non-link-local address → network
+  `ONLINE`. Of those interfaces' addresses, only IPv4 site-local ones are collected into
+  `hostAddresses` (what a phone on the LAN can actually browse to).
+- Re-checked on the SAME 10-second `@Scheduled` poll as `DriveLocator`, inside
+  `DriveScanScheduler` (one scheduler, two private methods — `scanStorage()` /
+  `scanNetwork()` — do not split into a second `@Scheduled` bean). State held in
+  `NetworkStatusHolder` (`AtomicReference<NetworkStatus>`). Logs INFO only on found→lost /
+  lost→found transitions, including addresses on network-up — never every poll.
 
 ## Workflow rules — read carefully
 
@@ -80,10 +96,13 @@ personal-cloud-storage-service/
 
 ## Parts
 
+Order: Part 1 → Part 1.5 → Part 2 → 3 → 4 → 5 → 6 → 7 → 8.
+
 - **Part 1 — Project skeleton + drive detection.** DONE. Maven Spring Boot skeleton (web,
   validation, actuator), Vite React placeholder, `DriveLocator` + polling + root holder,
   `GET /api/status`, `scripts/setup-drive.md`, config keys `storage.volume-label`,
   `storage.marker-uuid`, `storage.data-folder`.
+- **Part 1.5 — Network state detection.** DONE. See "Network detection" section above.
 - **Part 2 — SafePathResolver + directory listing.** `SafePathResolver` per security reqs
   above. Central `@RestControllerAdvice`: `AccessDeniedException`→403, storage offline→503,
   not found→404. `GET /api/files?path=` → JSON array (name, isDirectory, sizeBytes,
@@ -123,10 +142,23 @@ personal-cloud-storage-service/
   `DEPLOYMENT.md`. Actuator health wired for the service wrapper. Final README polish:
   architecture diagram (ASCII), screenshots placeholder, security design section
   (SafePathResolver + threat model).
+- **Part 8 — Expiring share links.** Registered, NOT YET BUILT. Runs after Part 7 (depends on
+  Part 5 auth + Part 3 streaming downloads). Authenticated `POST /api/share` {path,
+  expiresInHours, downloadOnly:true} → share URL with a signed HMAC token encoding
+  path+expiry+random token ID, no server-side session needed to validate. `GET /share/{token}`
+  is public: file share shows name/size + download button via the existing Range-enabled
+  download pipeline; folder share is a read-only listing with per-file download.
+  Invalid/expired token → clean error page, HTTP 410 for expired. Share access is read-only
+  by construction — tokens must never authorize upload/delete/rename/mkdir, and paths from
+  tokens still go through `SafePathResolver` like all other input. `DELETE
+  /api/share/{tokenId}` (authenticated) revokes via a denylist of token IDs persisted to a
+  JSON file in the app's working data folder + cached in memory. HMAC secret from env, kept
+  separate from the JWT secret. Tests: expired/tampered/revoked token rejected, folder share
+  can't escape root, share token rejected on any write endpoint.
 
 ## General quality bar
 
-- Meaningful package structure (`config`, `storage`, `security`, `upload`, `web`),
+- Meaningful package structure (`config`, `storage`, `network`, `security`, `upload`, `web`),
   constructor injection, no field `@Autowired`.
 - No TODO left without a comment explaining it. No dead code. No commented-out blocks.
 - Log with SLF4J: INFO for lifecycle events (drive found/lost), WARN for rejected paths
@@ -144,3 +176,6 @@ personal-cloud-storage-service/
   (5173/5174 already used by sibling projects on this machine).
 - Part 1 frontend placeholder uses plain inline styles / plain CSS — the Tailwind-vs-plain-
   CSS choice for the real UI is still open, to be settled before Part 6.
+- Network detection (Part 1.5) lives in its own `network` package rather than inside
+  `storage` — distinct concern (interfaces vs. filesystem), even though both are polled from
+  the single `DriveScanScheduler` in `storage` per the "one scheduler, two checks" directive.
