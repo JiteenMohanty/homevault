@@ -97,4 +97,40 @@ class SafePathResolverTest {
 
         assertThatThrownBy(() -> resolver.resolve("link-to-secret")).isInstanceOf(AccessDeniedException.class);
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"photo.jpg", "My Report 2024.pdf", "no-extension", "café ☕.txt"})
+    void sanitizeFilename_passesThroughValidNames(String name) {
+        assertThat(resolver.sanitizeFilename(name)).isEqualTo(name);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"CON", "con", "con.txt", "PRN.log", "AUX", "NUL", "COM1", "com3.txt", "LPT9"})
+    void sanitizeFilename_rejectsWindowsReservedNames(String name) {
+        assertThatThrownBy(() -> resolver.sanitizeFilename(name)).isInstanceOf(InvalidFilenameException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"trailing.", "trailing ", ""})
+    void sanitizeFilename_rejectsTrailingDotSpaceOrEmpty(String name) {
+        assertThatThrownBy(() -> resolver.sanitizeFilename(name)).isInstanceOf(InvalidFilenameException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {".", ".."})
+    void sanitizeFilename_rejectsDotAndDotDot(String name) {
+        assertThatThrownBy(() -> resolver.sanitizeFilename(name)).isInstanceOf(InvalidFilenameException.class);
+    }
+
+    @Test
+    void sanitizeFilename_rejectsNull() {
+        assertThatThrownBy(() -> resolver.sanitizeFilename(null)).isInstanceOf(InvalidFilenameException.class);
+    }
+
+    @Test
+    void sanitizeFilename_stripsEmbeddedTraversal_toJustTheBasename() {
+        assertThat(resolver.sanitizeFilename("../../evil.txt")).isEqualTo("evil.txt");
+        assertThat(resolver.sanitizeFilename("a/b/c.txt")).isEqualTo("c.txt");
+        assertThat(resolver.sanitizeFilename("..\\..\\evil.txt")).isEqualTo("evil.txt");
+    }
 }

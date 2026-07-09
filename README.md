@@ -9,13 +9,13 @@ and downloading files from a phone or any device on the network.
 
 ## Status
 
-**Part 3 complete: download (streaming + Range) and zip.**
+**Part 4 complete: upload (chunked + resumable), mkdir, delete, rename.**
 
 - [x] Part 1 — Project skeleton + drive detection
 - [x] Part 1.5 — Network state detection
 - [x] Part 2 — SafePathResolver + directory listing
 - [x] Part 3 — Download (streaming + Range) and zip
-- [ ] Part 4 — Upload (chunked + resumable), mkdir, delete, rename
+- [x] Part 4 — Upload (chunked + resumable), mkdir, delete, rename
 - [ ] Part 5 — Auth (single user, JWT)
 - [ ] Part 6 — React frontend
 - [ ] Part 7 — Windows service + packaging
@@ -101,7 +101,17 @@ into it instead of touching `Paths.get`/`Path.of` on request data). Algorithm:
 
 Any rejection throws `AccessDeniedException` → HTTP `403`. All exceptions are mapped
 centrally by `ApiExceptionHandler` (`@RestControllerAdvice`): `AccessDeniedException`→403,
-`StorageOfflineException`→503 `{"status":"STORAGE_OFFLINE"}`, `NotFoundException`→404.
+`StorageOfflineException`→503 `{"status":"STORAGE_OFFLINE"}`, `NotFoundException`→404,
+`InvalidFilenameException`→400, `BadRequestException`→400, `ConflictException`→409,
+`RangeNotSatisfiableException`→416.
+
+`SafePathResolver.sanitizeFilename` handles the other half of the security spec's path rules:
+untrusted filenames (upload target names, rename targets) are reduced to a bare basename via
+the same "only `SafePathResolver` touches `Paths.get`" discipline - any embedded directory
+components or `..` segments are silently stripped to just the last element, then the result
+is rejected (`InvalidFilenameException` → 400) if it's empty, `.`/`..`, ends in a dot or
+space, or is a Windows-reserved device name (`CON`, `COM1`, etc. - matched case-insensitively
+and regardless of extension).
 
 ## Downloads and zip
 
@@ -126,6 +136,45 @@ in memory or written to a temp file first.
   disconnect, drive unplugged) is caught at the outer level and logged at INFO with just the
   message — never a raw stack trace.
 
+## Upload protocol
+
+Chunked and resumable, so a dropped connection on mobile data doesn't mean re-uploading a
+multi-GB file from scratch:
+
+1. `POST /api/upload/init` `{path, fileName, totalSizeBytes, chunkSizeBytes}` → creates an
+   in-memory `UploadSession` (server-generated `uploadId`) and a private scratch folder at
+   `.uploads-tmp/<uploadId>/` inside the storage root (same volume as the final destination,
+   so the eventual move can be atomic). `fileName` goes through `sanitizeFilename`.
+2. `PUT /api/upload/{uploadId}/chunk/{index}` — raw request body streamed straight to
+   `.uploads-tmp/<uploadId>/chunk-<index>` (via `HttpServletRequest.getInputStream()`, never
+   buffered as a byte array). Chunks can arrive in any order; each is keyed by index. PUTting
+   the same index again overwrites it, so a failed chunk can just be retried.
+3. `GET /api/upload/{uploadId}` → `{status, receivedChunks, totalChunks}` - poll this to
+   resume after a network drop and PUT whatever indices are still missing.
+4. `POST /api/upload/{uploadId}/complete?overwrite=false` → verifies every chunk 0..N-1 is
+   present (400 if not), concatenates them in index order into an assembled temp file, then
+   `Files.move(..., ATOMIC_MOVE)`s it onto the final target. `409` if the target already
+   exists and `overwrite` isn't `true`. Cleans up the scratch folder and the in-memory session
+   either way once the target check has passed.
+
+Sessions live only in memory - they're coordination state for the client's *current* attempt,
+not the record of truth (the chunk files on disk are). A network drop and resume within the
+same server process works; a full server restart loses the session object, so the client
+would start a fresh `/init`. Abandoned scratch folders (never completed, no live session)
+are swept up by `UploadCleanupScheduler`, which runs hourly and deletes any `.uploads-tmp/*`
+subfolder whose *disk* last-modified time is older than 24h - it scans the filesystem
+directly rather than trusting in-memory session age, so it still cleans up an upload that was
+abandoned right before a server restart.
+
+## Folder management
+
+`POST /api/mkdir` `{path}` creates a directory (with intermediate parents, like `mkdir -p`) -
+`409` if something already exists there. `DELETE /api/files?path=&recursive=` removes a file
+or folder; a non-empty folder requires `recursive=true` or it's `409`. `PUT /api/rename`
+`{path, newName}` renames in place (`newName` goes through `sanitizeFilename`) - `409` if the
+target name is already taken. Renaming or deleting the storage root itself (`path=""`) is
+rejected with `400`, not silently turned into "move root into a new subfolder of itself".
+
 ## Configuration
 
 `backend/src/main/resources/application.yml`:
@@ -145,6 +194,13 @@ storage:
 | GET | `/api/files?path=<relative>` | JSON array of `{name, isDirectory, sizeBytes, lastModified}`, folders first then case-insensitive by name. Empty/absent `path` lists the root. Hides the drive marker file and hidden/system files. `403` on any path outside the storage root, `503` if storage is offline, `404` if the resolved path isn't a directory. |
 | GET | `/api/download?path=<relative>` | Streams the file. Supports `Range` (`206` + `Content-Range`, or `416` if unsatisfiable). `404` if not a regular file, `503` if offline, `403` outside the root. |
 | GET | `/api/zip?path=<relative>` | Streams the folder as a zip built on the fly (no temp file). `404` if not a directory, `503` if offline, `403` outside the root. |
+| POST | `/api/mkdir` `{path}` | Creates a directory (with parents). `409` if already exists. |
+| DELETE | `/api/files?path=&recursive=` | Deletes a file or folder. `409` on a non-empty folder without `recursive=true`; `400` on deleting the root. |
+| PUT | `/api/rename` `{path, newName}` | Renames in place; `newName` sanitized. `409` if target exists; `400` on renaming the root. |
+| POST | `/api/upload/init` `{path, fileName, totalSizeBytes, chunkSizeBytes}` | Starts a chunked upload → `{uploadId, status, receivedChunks, totalChunks}`. |
+| PUT | `/api/upload/{uploadId}/chunk/{index}` | Raw bytes body, streamed to disk. Returns current status. `400` on an out-of-range index. |
+| POST | `/api/upload/{uploadId}/complete?overwrite=` | Assembles chunks and atomically moves into place → `FileEntry`. `400` if chunks are missing; `409` if target exists without `overwrite=true`. |
+| GET | `/api/upload/{uploadId}` | Status + received chunk indices, for resuming after a drop. `404` if unknown. |
 | GET | `/actuator/health` | Spring Boot health check. |
 
 More endpoints are added in later parts (see status checklist above).
@@ -173,17 +229,31 @@ perform-then-`asyncDispatch` pattern `StreamingResponseBody` requires) for whole
 partial-range downloads with byte-exact body assertions, the real RFC 5987
 `Content-Disposition` header for a filename with spaces and Unicode, `416` on an out-of-range
 request, `404`/`503` error paths, and zip contents (nested folders, hidden/marker exclusion).
+`sanitizeFilename` is tested against reserved names, trailing dot/space, `.`/`..`, and
+embedded traversal (`"../../evil.txt"` → `"evil.txt"`). `UploadService` is tested directly
+(no HTTP layer) for out-of-order chunk arrival assembling correctly, the resume flow (status
+reflects exactly the chunks received so far), and the overwrite conflict/success paths;
+`UploadController` adds an HTTP-level end-to-end test of the full init→chunk→chunk→complete
+flow. `UploadCleanupScheduler` is tested by manipulating real file timestamps
+(`Files.setLastModifiedTime`) to simulate a 24h-stale upload without waiting. `FilesController`
+covers mkdir/delete/rename success paths, 409 conflicts, 400s for root deletion/rename, and
+traversal rejection for all three.
 
 ## Security design
 
 **Threat model:** this app exposes a filesystem over HTTP to the open LAN (and later, via
 JWT auth, to the internet). The primary risk is path traversal — a request that reads,
 writes, or deletes something outside the designated storage folder. Every endpoint that
-touches the filesystem from user input must go through `SafePathResolver`; see
-[Path safety](#path-safety) above for the algorithm and the ArchUnit test that keeps it that
-way as new endpoints (upload, delete, rename) are added in later parts. Download and zip
-(Part 3) already go through it, and never buffer file contents in memory (see
-[Downloads and zip](#downloads-and-zip) above).
+touches the filesystem from user input goes through `SafePathResolver` (path resolution) or
+`SafePathResolver.sanitizeFilename` (bare names for upload targets and renames); see
+[Path safety](#path-safety) above for both algorithms and the ArchUnit test that enforces it.
+As of Part 4, every file-touching endpoint (list, download, zip, upload, mkdir, delete,
+rename) goes through one of the two. Download/zip/upload never buffer full file contents in
+memory (see [Downloads and zip](#downloads-and-zip) and [Upload protocol](#upload-protocol)
+above). Deleting or renaming the storage root itself is explicitly blocked (`400`), and the
+chunked-upload endpoints never trust the `uploadId` path variable as a filesystem name
+directly - every operation first looks it up in the in-memory session store, so an unknown or
+guessed `uploadId` 404s before any path is touched.
 
 ## Roadmap notes
 

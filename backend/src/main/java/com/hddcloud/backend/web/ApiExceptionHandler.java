@@ -1,6 +1,7 @@
 package com.hddcloud.backend.web;
 
 import com.hddcloud.backend.security.AccessDeniedException;
+import com.hddcloud.backend.security.InvalidFilenameException;
 import com.hddcloud.backend.storage.StorageOfflineException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -31,5 +32,20 @@ public class ApiExceptionHandler {
         return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                 .header(HttpHeaders.CONTENT_RANGE, "bytes */" + e.totalSize())
                 .body(new ErrorResponse("RANGE_NOT_SATISFIABLE"));
+    }
+
+    @ExceptionHandler(InvalidFilenameException.class)
+    public ResponseEntity<ErrorResponse> handleInvalidFilename() {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(new ErrorResponse("INVALID_FILENAME"));
+    }
+
+    @ExceptionHandler(BadRequestException.class)
+    public ResponseEntity<ErrorResponse> handleBadRequest() {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(new ErrorResponse("BAD_REQUEST"));
+    }
+
+    @ExceptionHandler(ConflictException.class)
+    public ResponseEntity<ErrorResponse> handleConflict() {
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(new ErrorResponse("CONFLICT"));
     }
 }

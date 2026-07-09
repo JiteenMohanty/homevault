@@ -142,12 +142,40 @@ Order: Part 1 → Part 1.5 → Part 2 → 3 → 4 → 5 → 6 → 7 → 8.
   async under Spring MVC - MockMvc tests need the two-phase `perform()` →
   `andExpect(request().asyncStarted())` → `perform(asyncDispatch(result))` pattern to actually
   execute the stream and populate the response.
-- **Part 4 — Upload (chunked + resumable), mkdir, delete, rename.** `POST /api/upload/init`
-  → `{uploadId, receivedChunks:[]}`; `PUT /api/upload/{uploadId}/chunk/{index}` streams to
-  `.uploads-tmp` on the HDD; `POST /api/upload/{uploadId}/complete` verifies + atomic same-
-  volume move; `GET /api/upload/{uploadId}` status for resume. 409 on existing target unless
-  `overwrite=true`. Scheduled cleanup of stale incomplete uploads >24h. `POST /api/mkdir`,
-  `DELETE /api/files?path=` (recursive requires `recursive=true` flag), `PUT /api/rename`.
+- **Part 4 — Upload (chunked + resumable), mkdir, delete, rename.** DONE. `upload` package:
+  `UploadSession` (in-memory only, `ConcurrentHashMap`-backed `UploadSessionStore` - no DB per
+  spec; chunk files on disk are the durable record, the session is just coordination state for
+  the *current* client attempt), `UploadService` (business logic), `UploadCleanupScheduler`
+  (hourly, disk-timestamp-based so it survives restarts - see decisions below). `POST
+  /api/upload/init` `{path, fileName, totalSizeBytes, chunkSizeBytes}` → sanitizes fileName via
+  `SafePathResolver.sanitizeFilename` (new method, see below), creates
+  `.uploads-tmp/<uploadId>/` inside the storage root (same volume as the eventual target, so
+  the final move can be `ATOMIC_MOVE`). `PUT /api/upload/{uploadId}/chunk/{index}` streams the
+  raw request body via `HttpServletRequest.getInputStream()` directly to
+  `.uploads-tmp/<uploadId>/chunk-<index>` (never buffered as a byte array) - chunks can arrive
+  in any order, each keyed by index, re-PUT overwrites. `POST
+  /api/upload/{uploadId}/complete?overwrite=` verifies all chunks 0..N-1 present (else 400),
+  concatenates them in order into an assembled temp file, `Files.move(...,
+  StandardCopyOption.ATOMIC_MOVE)`s onto the target (409 if target exists and
+  `overwrite!=true`), deletes the scratch folder, removes the session. `GET
+  /api/upload/{uploadId}` → status/receivedChunks/totalChunks for resume, 404 if unknown -
+  every upload endpoint looks up `uploadId` in the session store FIRST, before touching any
+  path, so an unknown/forged uploadId never reaches the filesystem as a folder name. `POST
+  /api/mkdir` (creates parents, 409 if target exists), `DELETE /api/files?path=&recursive=`
+  (409 on non-empty folder without `recursive=true`, best-effort `storage.FileTreeDeleter` for
+  the actual recursive delete), `PUT /api/rename` `{path, newName}` (newName sanitized via
+  `sanitizeFilename`, 409 if target exists). Deleting/renaming the root itself (`path=""`) is
+  explicitly rejected with 400 rather than silently doing something structurally wrong (see
+  decisions below).
+  - `SafePathResolver.sanitizeFilename(String)` (new): extracts just the basename via
+    `Path.of(name).getFileName()` (inside `SafePathResolver`, so it stays ArchUnit-compliant -
+    this was the resolution to a real tension between security req #1 "only SafePathResolver
+    touches Paths.get" and security req #3 "sanitize via Paths.get(name).getFileName()"),
+    silently stripping any embedded traversal/directory components, then rejects
+    (`InvalidFilenameException` → 400) empty/blank, `.`/`..` (needed - a "sanitized" filename
+    of ".." would let a later `dir.resolve(name)` escape `dir`, even though it passed the
+    basename extraction), trailing dot/space, and Windows reserved device names
+    (case-insensitive, matched on the part before the first dot so `CON.txt` is caught too).
 - **Part 5 — Auth (single user, JWT).** Username + bcrypt hash from env/`application.yml`
   (never plaintext in repo). `POST /api/auth/login` → HS256 JWT, 24h expiry, secret from env.
   All `/api/**` except `/api/auth/login` and `/api/status` require `Authorization: Bearer`.
@@ -225,3 +253,31 @@ Order: Part 1 → Part 1.5 → Part 2 → 3 → 4 → 5 → 6 → 7 → 8.
   log at INFO and move to the next entry) - a real disconnect mid-zip means every remaining
   entry logs once and fails fast on the write, which is bounded by folder size and was judged
   simpler and more honest than trying to detect broken-pipe specifically.
+- Upload session tracking is a plain in-memory `ConcurrentHashMap` (`UploadSessionStore`), not
+  a database or a JSON sidecar file — consistent with "no database" and with the existing
+  `StorageRootHolder`/`NetworkStatusHolder` pattern of ephemeral coordination state backed by
+  the filesystem as the real source of truth. Consequence: resume works across a network drop
+  within the same server process, not across a server restart (the chunk *files* survive a
+  restart, but the session object doesn't — a client would just re-`/init`).
+  `UploadCleanupScheduler` compensates for this at the edges by reading disk timestamps
+  directly rather than session-creation time, so orphaned scratch folders from a previous
+  process still get swept up after 24h even with no session left to reference them.
+- `.uploads-tmp` is hidden from `/api/files` listings and zip exports (via `FileVisibility`,
+  which now also depends on `upload.UploadSession` for the folder-name constant — consistent
+  with the existing `web`→`storage`/`security` dependency direction, not circular) but is
+  **not** specially blocked from direct operations like `DELETE /api/files?path=.uploads-tmp`.
+  `SafePathResolver` only enforces "stays inside the root," not "stays outside reserved
+  subfolders" — going further would need endpoint-specific denylisting the spec didn't ask
+  for. Low risk for a single-user personal app; noted here in case it matters later.
+- `BadRequestException` (400) and `ConflictException` (409) are generic/reusable rather than
+  one exception class per validation rule (rename-root, delete-root, chunk-index-out-of-range,
+  missing-chunks-at-complete for the former; mkdir-exists, delete-nonempty, rename-target-
+  exists, upload-complete-target-exists for the latter) — same custom-exception-plus-central-
+  handler shape as the Part 2/3 exceptions, just consolidated since the response body doesn't
+  need to distinguish *which* 400 or *which* 409 (the endpoint and message already do).
+- `FileEntry` gained a static `of(Path)` factory (used by listing, mkdir, rename, and upload
+  complete) to stop duplicating the "stat a path into a FileEntry" logic that was previously
+  private to `FilesController`.
+- mkdir uses `Files.createDirectories` (parents included) rather than single-level
+  `createDirectory`, since a "New Folder" UI action shouldn't fail just because an intermediate
+  segment doesn't exist yet — purely additive, no overwrite/delete risk.

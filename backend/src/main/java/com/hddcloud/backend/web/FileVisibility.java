@@ -1,6 +1,7 @@
 package com.hddcloud.backend.web;
 
 import com.hddcloud.backend.storage.DriveLocator;
+import com.hddcloud.backend.upload.UploadSession;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,7 +13,8 @@ public final class FileVisibility {
     }
 
     public static boolean isVisible(Path path) {
-        if (path.getFileName().toString().equals(DriveLocator.MARKER_FILE_NAME)) {
+        String name = path.getFileName().toString();
+        if (name.equals(DriveLocator.MARKER_FILE_NAME) || name.equals(UploadSession.UPLOADS_TMP_FOLDER)) {
             return false;
         }
         try {
