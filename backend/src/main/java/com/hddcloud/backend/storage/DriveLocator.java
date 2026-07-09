@@ -20,7 +20,9 @@ import org.springframework.stereotype.Component;
 public class DriveLocator {
 
     private static final Logger log = LoggerFactory.getLogger(DriveLocator.class);
-    private static final String MARKER_FILE_NAME = ".cloudstorage-id";
+
+    /** Also used to hide the marker file from directory listings, should it ever appear inside the data folder. */
+    public static final String MARKER_FILE_NAME = ".cloudstorage-id";
 
     private final RootDirectoryProvider rootDirectoryProvider;
     private final VolumeLabelResolver volumeLabelResolver;

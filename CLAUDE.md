@@ -103,15 +103,26 @@ Order: Part 1 → Part 1.5 → Part 2 → 3 → 4 → 5 → 6 → 7 → 8.
   `GET /api/status`, `scripts/setup-drive.md`, config keys `storage.volume-label`,
   `storage.marker-uuid`, `storage.data-folder`.
 - **Part 1.5 — Network state detection.** DONE. See "Network detection" section above.
-- **Part 2 — SafePathResolver + directory listing.** `SafePathResolver` per security reqs
-  above. Central `@RestControllerAdvice`: `AccessDeniedException`→403, storage offline→503,
-  not found→404. `GET /api/files?path=` → JSON array (name, isDirectory, sizeBytes,
-  lastModified ISO-8601), folders first then case-insensitive name, hide marker/hidden/system
-  files. ArchUnit test enforcing only `SafePathResolver` touches `Paths.get`/`Path.of` with
-  request data. Hostile-input tests (must all 403): `../../../Windows/System32`,
-  `..%2f..%2fWindows`, `%2e%2e/%2e%2e/secret`, `folder/../../../etc`, `..\\..\\Users`,
-  `file\0.txt`, `E:\\..\\C:\\Users`, `/etc/passwd`, `C:\\Windows`. Valid-input tests (must
-  pass): `photos/trip`, `a/b/../c` (stays inside), empty string.
+- **Part 2 — SafePathResolver + directory listing.** DONE. `SafePathResolver`
+  (`security` package) per security reqs above: resolve against root → `.normalize()` →
+  `startsWith(root)` check → `toRealPath()` re-check against `root.toRealPath()` for existing
+  files (symlink defeat) → null-byte check up front. Central `@RestControllerAdvice`
+  (`ApiExceptionHandler`): `AccessDeniedException`→403, `StorageOfflineException`→503
+  `{"status":"STORAGE_OFFLINE"}`, `NotFoundException`→404. `GET /api/files?path=` → JSON
+  array (name, isDirectory, sizeBytes, lastModified ISO-8601), folders first then case-
+  insensitive name, hide marker/hidden/system files. ArchUnit test
+  (`architecture.PathConstructionArchTest`) enforcing only `SafePathResolver` calls
+  `Paths.get`/`Path.of` — verified it actually fires by introducing a deliberate violation,
+  confirming the failure, then removing it. Hostile-input tests (must all 403):
+  `../../../Windows/System32`, `..%2f..%2fWindows`, `%2e%2e/%2e%2e/secret`,
+  `folder/../../../etc`, `..\\..\\Users`, `file\0.txt`, `E:\\..\\C:\\Users`, `/etc/passwd`,
+  `C:\\Windows`. Valid-input tests (must pass): `photos/trip`, `a/b/../c` (stays inside),
+  empty string. Verified against a real running Tomcat (not just MockMvc) that
+  `..%2f..%2fWindows` and `%2e%2e/%2e%2e/secret` arrive at `@RequestParam String` already
+  URL-decoded to `../../Windows` / `../../secret` — `SafePathResolverTest` tests those decoded
+  forms directly; `FilesControllerTest` additionally sends the raw encoded query string
+  through `MockMvc.perform(get(URI.create(...)))` (the string-template `get(String)` overload
+  does NOT decode `%2f` the way a real request does — don't use it for this kind of test).
 - **Part 3 — Download (streaming + Range) and zip.** `GET /api/download?path=` streaming
   with `StreamingResponseBody`, HTTP Range → 206, correct Content-Type (probed), RFC 5987
   encoded Content-Disposition. `GET /api/zip?path=` — on-the-fly `ZipOutputStream`, no temp
@@ -179,3 +190,13 @@ Order: Part 1 → Part 1.5 → Part 2 → 3 → 4 → 5 → 6 → 7 → 8.
 - Network detection (Part 1.5) lives in its own `network` package rather than inside
   `storage` — distinct concern (interfaces vs. filesystem), even though both are polled from
   the single `DriveScanScheduler` in `storage` per the "one scheduler, two checks" directive.
+- `AccessDeniedException` and `StorageOfflineException` (Part 2) are custom unchecked classes
+  (not `java.nio.file.AccessDeniedException`, which is checked and awkward to throw from deep
+  call chains) — no Spring Security dependency exists yet (added Part 5), so there's no
+  built-in unchecked `AccessDeniedException` to reuse either.
+- `GET /api/files` treats a resolved path that exists but isn't a directory the same as
+  "doesn't exist" → 404 (spec didn't say what a file-not-folder listing request should do;
+  404 was the simplest defensible default over introducing a new response shape).
+  `sizeBytes` is `0` for directories (recursive size was out of scope for this part).
+- `DriveLocator.MARKER_FILE_NAME` was widened from private to a public constant so the
+  listing filter in `FilesController` can reuse it instead of duplicating the string literal.
