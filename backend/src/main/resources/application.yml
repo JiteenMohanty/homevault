@@ -1,0 +1,22 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: hddcloud-backend
+
+storage:
+  volume-label: CLOUDHDD
+  # Generate with: [guid]::NewGuid() in PowerShell. Must match scripts/setup-drive.md.
+  marker-uuid: 00000000-0000-0000-0000-000000000000
+  data-folder: CloudData
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+
+logging:
+  level:
+    com.hddcloud.backend: INFO
