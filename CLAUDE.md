@@ -123,11 +123,25 @@ Order: Part 1 → Part 1.5 → Part 2 → 3 → 4 → 5 → 6 → 7 → 8.
   forms directly; `FilesControllerTest` additionally sends the raw encoded query string
   through `MockMvc.perform(get(URI.create(...)))` (the string-template `get(String)` overload
   does NOT decode `%2f` the way a real request does — don't use it for this kind of test).
-- **Part 3 — Download (streaming + Range) and zip.** `GET /api/download?path=` streaming
-  with `StreamingResponseBody`, HTTP Range → 206, correct Content-Type (probed), RFC 5987
-  encoded Content-Disposition. `GET /api/zip?path=` — on-the-fly `ZipOutputStream`, no temp
-  file, skip erroring entries with a log rather than aborting. Graceful client-disconnect /
-  drive-unplugged-mid-stream handling (no stack trace spam).
+- **Part 3 — Download (streaming + Range) and zip.** DONE. `GET /api/download?path=`:
+  `StreamingResponseBody` reads via a positioned `SeekableByteChannel` in 8KB chunks (never
+  Spring's `ResourceRegion`/`ResourceRegionHttpMessageConverter` shortcut - the security spec
+  named `StreamingResponseBody` explicitly, so Range handling is hand-rolled in
+  `RangeParser`/`ByteRange`: `bytes=start-end` / `start-` / `-suffixLength`, first range only
+  if multiple given, malformed syntax ignored (serves whole file), out-of-bounds throws
+  `RangeNotSatisfiableException` → 416 with `Content-Range: bytes */<size>` (added to
+  `ApiExceptionHandler` alongside the Part 2 exceptions). `Content-Type` via
+  `Files.probeContentType` (fallback `application/octet-stream`); `Content-Disposition` via
+  Spring's `ContentDisposition.attachment().filename(name, UTF_8)` - verified empirically it
+  emits both a `filename="=?UTF-8?Q?...?="` fallback and `filename*=UTF-8''...` RFC 5987 for
+  non-ASCII names. `GET /api/zip?path=` streams via `ZipOutputStream` directly over the
+  response `OutputStream` (no temp file), walked with `Files.walkFileTree` pruning hidden/
+  marker subtrees via the shared `web.FileVisibility` helper (extracted from `FilesController`
+  in this part so both reuse it); each entry write is individually try/caught so one bad file
+  logs at INFO and the zip continues rather than aborting. `StreamingResponseBody` bodies run
+  async under Spring MVC - MockMvc tests need the two-phase `perform()` →
+  `andExpect(request().asyncStarted())` → `perform(asyncDispatch(result))` pattern to actually
+  execute the stream and populate the response.
 - **Part 4 — Upload (chunked + resumable), mkdir, delete, rename.** `POST /api/upload/init`
   → `{uploadId, receivedChunks:[]}`; `PUT /api/upload/{uploadId}/chunk/{index}` streams to
   `.uploads-tmp` on the HDD; `POST /api/upload/{uploadId}/complete` verifies + atomic same-
@@ -200,3 +214,14 @@ Order: Part 1 → Part 1.5 → Part 2 → 3 → 4 → 5 → 6 → 7 → 8.
   `sizeBytes` is `0` for directories (recursive size was out of scope for this part).
 - `DriveLocator.MARKER_FILE_NAME` was widened from private to a public constant so the
   listing filter in `FilesController` can reuse it instead of duplicating the string literal.
+- Range parsing is fully hand-rolled (`RangeParser`) rather than delegating to Spring's
+  `HttpRange`/`ResourceRegion` support, since the security spec explicitly named
+  `StreamingResponseBody` as the download mechanism and `ResourceRegion` is a different,
+  higher-level Spring MVC feature that bypasses manual streaming entirely.
+  `RangeNotSatisfiableException` (416) follows the same custom-exception-plus-central-handler
+  pattern as the Part 2 exceptions rather than a one-off in the controller.
+  "Skip files that error mid-zip" is implemented as one try/catch per zip entry with no
+  attempt to distinguish "this file failed to read" from "the client disconnected" (both just
+  log at INFO and move to the next entry) - a real disconnect mid-zip means every remaining
+  entry logs once and fails fast on the write, which is bounded by folder size and was judged
+  simpler and more honest than trying to detect broken-pipe specifically.

@@ -1,7 +1,6 @@
 package com.hddcloud.backend.web;
 
 import com.hddcloud.backend.security.SafePathResolver;
-import com.hddcloud.backend.storage.DriveLocator;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
@@ -33,24 +32,13 @@ public class FilesController {
 
         try (Stream<Path> children = Files.list(resolved)) {
             return children
-                    .filter(this::isVisible)
+                    .filter(FileVisibility::isVisible)
                     .map(this::toEntry)
                     .sorted(Comparator.comparing((FileEntry e) -> !e.isDirectory())
                             .thenComparing(e -> e.name().toLowerCase()))
                     .toList();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
-        }
-    }
-
-    private boolean isVisible(Path child) {
-        if (child.getFileName().toString().equals(DriveLocator.MARKER_FILE_NAME)) {
-            return false;
-        }
-        try {
-            return !Files.isHidden(child);
-        } catch (IOException e) {
-            return false;
         }
     }
 

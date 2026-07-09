@@ -9,12 +9,12 @@ and downloading files from a phone or any device on the network.
 
 ## Status
 
-**Part 2 complete: SafePathResolver + directory listing.**
+**Part 3 complete: download (streaming + Range) and zip.**
 
 - [x] Part 1 — Project skeleton + drive detection
 - [x] Part 1.5 — Network state detection
 - [x] Part 2 — SafePathResolver + directory listing
-- [ ] Part 3 — Download (streaming + Range) and zip
+- [x] Part 3 — Download (streaming + Range) and zip
 - [ ] Part 4 — Upload (chunked + resumable), mkdir, delete, rename
 - [ ] Part 5 — Auth (single user, JWT)
 - [ ] Part 6 — React frontend
@@ -103,6 +103,29 @@ Any rejection throws `AccessDeniedException` → HTTP `403`. All exceptions are 
 centrally by `ApiExceptionHandler` (`@RestControllerAdvice`): `AccessDeniedException`→403,
 `StorageOfflineException`→503 `{"status":"STORAGE_OFFLINE"}`, `NotFoundException`→404.
 
+## Downloads and zip
+
+`GET /api/download` and `GET /api/zip` stream directly to the response — nothing is buffered
+in memory or written to a temp file first.
+
+- **Download**: `StreamingResponseBody` reads the file through a positioned
+  `SeekableByteChannel` in 8KB chunks. A `Range: bytes=start-end` header (also `start-` and
+  `-suffixLength` forms) is hand-parsed by `RangeParser` rather than relying on Spring's
+  `ResourceRegion` machinery, so the streaming stays fully manual per the security spec.
+  Satisfiable ranges get `206` + `Content-Range`; no/invalid range header serves the whole
+  file as `200`; a syntactically valid but out-of-bounds range gets `416` with
+  `Content-Range: bytes */<size>`. `Content-Type` is probed via `Files.probeContentType`
+  (falls back to `application/octet-stream`); `Content-Disposition` is built with Spring's
+  `ContentDisposition` using UTF-8, which emits both a MIME-encoded-word fallback and an
+  RFC 5987 `filename*=UTF-8''...` parameter for names with spaces or Unicode.
+- **Zip**: `ZipOutputStream` wraps the response `OutputStream` directly. `Files.walkFileTree`
+  walks the folder, pruning hidden/marker subtrees via the same `FileVisibility` check used by
+  listing. Each file/directory entry is written in its own try/catch — an entry that errors
+  (unreadable file, disappears mid-walk) is skipped with a one-line INFO log; the rest of the
+  zip still completes. Any `IOException` from the underlying response stream itself (client
+  disconnect, drive unplugged) is caught at the outer level and logged at INFO with just the
+  message — never a raw stack trace.
+
 ## Configuration
 
 `backend/src/main/resources/application.yml`:
@@ -120,6 +143,8 @@ storage:
 |---|---|---|
 | GET | `/api/status` | `{"storage": "ONLINE"\|"OFFLINE", "network": "ONLINE"\|"OFFLINE", "hostAddresses": [...], "rootLabel", "freeSpaceBytes", "totalSpaceBytes"}`. Always `200`. Storage fields are `null` when storage is offline; network fields are always populated. |
 | GET | `/api/files?path=<relative>` | JSON array of `{name, isDirectory, sizeBytes, lastModified}`, folders first then case-insensitive by name. Empty/absent `path` lists the root. Hides the drive marker file and hidden/system files. `403` on any path outside the storage root, `503` if storage is offline, `404` if the resolved path isn't a directory. |
+| GET | `/api/download?path=<relative>` | Streams the file. Supports `Range` (`206` + `Content-Range`, or `416` if unsatisfiable). `404` if not a regular file, `503` if offline, `403` outside the root. |
+| GET | `/api/zip?path=<relative>` | Streams the folder as a zip built on the fly (no temp file). `404` if not a directory, `503` if offline, `403` outside the root. |
 | GET | `/actuator/health` | Spring Boot health check. |
 
 More endpoints are added in later parts (see status checklist above).
@@ -141,7 +166,13 @@ plus valid inputs; `FilesController` is tested with MockMvc for listing shape/so
 filtering, offline→503, not-found→404, and traversal→403 (including a real URL-encoded
 `%2f` traversal attempt sent through the full HTTP layer to confirm the servlet container's
 own decoding doesn't create a bypass). An ArchUnit test enforces that only `SafePathResolver`
-may call `Paths.get`/`Path.of`.
+may call `Paths.get`/`Path.of`. `RangeParser` is tested directly against every range form
+(start-end, open-ended, suffix, multiple ranges, malformed, inverted, out-of-bounds).
+`DownloadController` is tested with MockMvc (including the two-phase
+perform-then-`asyncDispatch` pattern `StreamingResponseBody` requires) for whole-file and
+partial-range downloads with byte-exact body assertions, the real RFC 5987
+`Content-Disposition` header for a filename with spaces and Unicode, `416` on an out-of-range
+request, `404`/`503` error paths, and zip contents (nested folders, hidden/marker exclusion).
 
 ## Security design
 
@@ -150,7 +181,9 @@ JWT auth, to the internet). The primary risk is path traversal — a request tha
 writes, or deletes something outside the designated storage folder. Every endpoint that
 touches the filesystem from user input must go through `SafePathResolver`; see
 [Path safety](#path-safety) above for the algorithm and the ArchUnit test that keeps it that
-way as new endpoints (upload, delete, rename, download, zip) are added in later parts.
+way as new endpoints (upload, delete, rename) are added in later parts. Download and zip
+(Part 3) already go through it, and never buffer file contents in memory (see
+[Downloads and zip](#downloads-and-zip) above).
 
 ## Roadmap notes
 
