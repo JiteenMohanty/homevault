@@ -1,6 +1,7 @@
 package com.hddcloud.backend.web;
 
 import com.hddcloud.backend.security.AccessDeniedException;
+import com.hddcloud.backend.security.AuthenticationFailedException;
 import com.hddcloud.backend.security.InvalidFilenameException;
 import com.hddcloud.backend.storage.StorageOfflineException;
 import org.springframework.http.HttpHeaders;
@@ -47,5 +48,10 @@ public class ApiExceptionHandler {
     @ExceptionHandler(ConflictException.class)
     public ResponseEntity<ErrorResponse> handleConflict() {
         return ResponseEntity.status(HttpStatus.CONFLICT).body(new ErrorResponse("CONFLICT"));
+    }
+
+    @ExceptionHandler(AuthenticationFailedException.class)
+    public ResponseEntity<ErrorResponse> handleAuthenticationFailed() {
+        return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(new ErrorResponse("UNAUTHORIZED"));
     }
 }

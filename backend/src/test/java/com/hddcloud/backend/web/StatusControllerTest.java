@@ -6,8 +6,12 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.hddcloud.backend.config.ClockConfig;
 import com.hddcloud.backend.network.NetworkStatus;
 import com.hddcloud.backend.network.NetworkStatusHolder;
+import com.hddcloud.backend.security.JwtAuthFilter;
+import com.hddcloud.backend.security.JwtService;
+import com.hddcloud.backend.security.SecurityProperties;
 import com.hddcloud.backend.storage.StorageRootHolder;
 import java.nio.file.Path;
 import java.util.List;
@@ -15,11 +19,22 @@ import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.context.annotation.Import;
 import org.springframework.test.web.servlet.MockMvc;
 
+/**
+ * addFilters=false: this slice tests status-reporting logic, not auth - see
+ * security.SecurityIntegrationTest for that. JwtAuthFilter still needs to be constructible
+ * (WebMvcTest auto-detects Filter beans regardless of addFilters), hence the extra imports.
+ */
 @WebMvcTest(StatusController.class)
+@AutoConfigureMockMvc(addFilters = false)
+@Import({JwtAuthFilter.class, JwtService.class, ClockConfig.class})
+@EnableConfigurationProperties(SecurityProperties.class)
 class StatusControllerTest {
 
     @Autowired

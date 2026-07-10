@@ -9,14 +9,14 @@ and downloading files from a phone or any device on the network.
 
 ## Status
 
-**Part 4 complete: upload (chunked + resumable), mkdir, delete, rename.**
+**Part 5 complete: auth (single user, JWT).**
 
 - [x] Part 1 — Project skeleton + drive detection
 - [x] Part 1.5 — Network state detection
 - [x] Part 2 — SafePathResolver + directory listing
 - [x] Part 3 — Download (streaming + Range) and zip
 - [x] Part 4 — Upload (chunked + resumable), mkdir, delete, rename
-- [ ] Part 5 — Auth (single user, JWT)
+- [x] Part 5 — Auth (single user, JWT)
 - [ ] Part 6 — React frontend
 - [ ] Part 7 — Windows service + packaging
 - [ ] Part 8 — Expiring share links (read-only, HMAC-signed, depends on Parts 3 & 5)
@@ -35,12 +35,15 @@ personal-cloud-storage-service/
 
 ```powershell
 cd backend
+$env:AUTH_PASSWORD_HASH = '<see scripts/setup-auth.md>'
+$env:JWT_SECRET = '<see scripts/setup-auth.md>'
 mvn spring-boot:run
 ```
 
-Starts on `http://localhost:8080`. Without a drive plugged in and configured (see
-[scripts/setup-drive.md](scripts/setup-drive.md)), `/api/status` reports `OFFLINE` and the
-app runs fine otherwise — it never crashes from a missing drive.
+Starts on `http://localhost:8080`. Startup fails fast if `JWT_SECRET` is missing or under 32
+bytes (see [Auth](#auth) below) - everything else degrades gracefully instead of crashing:
+without a drive plugged in and configured (see [scripts/setup-drive.md](scripts/setup-drive.md)),
+`/api/status` reports `OFFLINE`, and without `AUTH_PASSWORD_HASH` set, login just always fails.
 
 ## Running the frontend (dev mode)
 
@@ -175,6 +178,28 @@ or folder; a non-empty folder requires `recursive=true` or it's `409`. `PUT /api
 target name is already taken. Renaming or deleting the storage root itself (`path=""`) is
 rejected with `400`, not silently turned into "move root into a new subfolder of itself".
 
+## Auth
+
+Single user, JWT-based, stateless. See [scripts/setup-auth.md](scripts/setup-auth.md) for the
+full setup walkthrough (generating the password hash and JWT secret).
+
+- `POST /api/auth/login` `{username, password}` → `{token}`, an HS256 JWT valid 24h.
+- Every `/api/**` route except `/api/auth/login` and `/api/status` requires
+  `Authorization: Bearer <token>`; everything else (the frontend app shell once Part 6 lands,
+  `/actuator/health`) stays open, since you can't log in from a login page that itself
+  requires being logged in. `JwtAuthFilter` validates the token and populates the security
+  context; missing, malformed, tampered, or expired tokens are all left unauthenticated and
+  turned into a uniform `401 {"status":"UNAUTHORIZED"}` by the same entry point that also
+  backs failed `/api/auth/login` attempts - no distinction is made between "no token" and "bad
+  token" in the response, so a client can't fingerprint *why* it failed.
+- `LoginRateLimiter` locks a username out for 15 minutes after 5 failed attempts (including
+  attempts with the *correct* password during the lockout window) - keyed by username, not
+  client address, since this is a single-user app with exactly one account to protect.
+- Stateless sessions, CSRF disabled (JWT bearer tokens, no cookies), no CORS configuration at
+  all - the frontend is always same-origin (served directly by this backend in production; via
+  the Vite dev-server proxy in development, which means the browser never makes a genuinely
+  cross-origin request even locally).
+
 ## Configuration
 
 `backend/src/main/resources/application.yml`:
@@ -184,12 +209,18 @@ storage:
   volume-label: CLOUDHDD
   marker-uuid: <uuid — see scripts/setup-drive.md>
   data-folder: CloudData
+
+security:
+  username: admin
+  password-hash: ${AUTH_PASSWORD_HASH:}
+  jwt-secret: ${JWT_SECRET:}
 ```
 
 ## API
 
 | Method | Path | Description |
 |---|---|---|
+| POST | `/api/auth/login` `{username, password}` | → `{token}` (HS256 JWT, 24h). `401` on bad credentials or lockout. No auth required. |
 | GET | `/api/status` | `{"storage": "ONLINE"\|"OFFLINE", "network": "ONLINE"\|"OFFLINE", "hostAddresses": [...], "rootLabel", "freeSpaceBytes", "totalSpaceBytes"}`. Always `200`. Storage fields are `null` when storage is offline; network fields are always populated. |
 | GET | `/api/files?path=<relative>` | JSON array of `{name, isDirectory, sizeBytes, lastModified}`, folders first then case-insensitive by name. Empty/absent `path` lists the root. Hides the drive marker file and hidden/system files. `403` on any path outside the storage root, `503` if storage is offline, `404` if the resolved path isn't a directory. |
 | GET | `/api/download?path=<relative>` | Streams the file. Supports `Range` (`206` + `Content-Range`, or `416` if unsatisfiable). `404` if not a regular file, `503` if offline, `403` outside the root. |
@@ -203,7 +234,10 @@ storage:
 | GET | `/api/upload/{uploadId}` | Status + received chunk indices, for resuming after a drop. `404` if unknown. |
 | GET | `/actuator/health` | Spring Boot health check. |
 
-More endpoints are added in later parts (see status checklist above).
+All routes above except `/api/auth/login`, `/api/status`, and `/actuator/health` require
+`Authorization: Bearer <token>` (see [Auth](#auth)) - a missing/bad/expired token gets `401`
+before the route's own logic ever runs. More endpoints are added in later parts (see status
+checklist above).
 
 ## Testing
 
@@ -237,7 +271,20 @@ reflects exactly the chunks received so far), and the overwrite conflict/success
 flow. `UploadCleanupScheduler` is tested by manipulating real file timestamps
 (`Files.setLastModifiedTime`) to simulate a 24h-stale upload without waiting. `FilesController`
 covers mkdir/delete/rename success paths, 409 conflicts, 400s for root deletion/rename, and
-traversal rejection for all three.
+traversal rejection for all three. `JwtService` and `LoginRateLimiter` take an injectable
+`Clock`, so token expiry and the 15-minute lockout window are tested by advancing a fake clock
+rather than sleeping - `LoginRateLimiterTest` proves both the lock-after-5-failures and the
+lock-expires-and-resets-after-15-minutes behavior deterministically.
+`SecurityIntegrationTest` boots the full app (not a slice, and *without*
+`addFilters=false`) to exercise the real filter chain end-to-end: no token, a malformed
+token, a token signed with the wrong secret, and a genuinely expired token all `401`; a valid
+token reaches the controller (proven by getting a `503` from the offline-mocked storage, not
+a `401`); and the login endpoint itself is tested for correct/incorrect credentials. The four
+pre-existing `@WebMvcTest` slices (`StatusController`/`FilesController`/`DownloadController`/
+`UploadController`) now run with `@AutoConfigureMockMvc(addFilters = false)` since they test
+their own endpoint's logic, not auth - `JwtAuthFilter` still has to be constructible in those
+contexts (`@WebMvcTest` auto-detects `Filter` beans regardless of `addFilters`), so they
+`@Import` its dependency chain explicitly.
 
 ## Security design
 
@@ -254,6 +301,15 @@ above). Deleting or renaming the storage root itself is explicitly blocked (`400
 chunked-upload endpoints never trust the `uploadId` path variable as a filesystem name
 directly - every operation first looks it up in the in-memory session store, so an unknown or
 guessed `uploadId` 404s before any path is touched.
+
+As of Part 5, the second major risk is unauthorized access - see [Auth](#auth) above. Two
+choices worth calling out: login failures never distinguish "wrong password" from "account
+locked" in the response (both are a uniform `401`), so a client can't use the response to
+figure out whether it's brute-forcing a real account; and the JWT secret is a hard startup
+requirement (`SecurityProperties.jwtSecret` is `@NotBlank`, and even a present-but-too-short
+secret fails via `Keys.hmacShaKeyFor`'s own validation) rather than a soft default, because a
+broken or absent signing key silently protecting nothing is worse than the app refusing to
+start.
 
 ## Roadmap notes
 

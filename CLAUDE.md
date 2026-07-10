@@ -176,11 +176,58 @@ Order: Part 1 → Part 1.5 → Part 2 → 3 → 4 → 5 → 6 → 7 → 8.
     of ".." would let a later `dir.resolve(name)` escape `dir`, even though it passed the
     basename extraction), trailing dot/space, and Windows reserved device names
     (case-insensitive, matched on the part before the first dot so `CON.txt` is caught too).
-- **Part 5 — Auth (single user, JWT).** Username + bcrypt hash from env/`application.yml`
-  (never plaintext in repo). `POST /api/auth/login` → HS256 JWT, 24h expiry, secret from env.
-  All `/api/**` except `/api/auth/login` and `/api/status` require `Authorization: Bearer`.
-  In-memory rate limiting: lock 15 min after 5 failed attempts. Stateless sessions, CORS
-  same-origin, CSRF disabled (JWT, no cookies).
+- **Part 5 — Auth (single user, JWT).** DONE. `security` package: `SecurityProperties`
+  (`username`, `password-hash` from `${AUTH_PASSWORD_HASH:}`, `jwt-secret` from
+  `${JWT_SECRET:}`; `username`/`jwtSecret` are `@NotBlank` so a missing/empty secret fails
+  startup fast via config validation - clearer than letting it fail deep inside
+  `Keys.hmacShaKeyFor`, though that would also catch a too-short-but-present secret).
+  `JwtService` (HS256, 24h expiry, `io.jsonwebtoken`/jjwt 0.12.x, takes an injectable `Clock`
+  so expiry is testable without sleeping - `.clock(() -> Date.from(clock.instant()))` on the
+  parser builder makes validation use the SAME clock as generation). `LoginRateLimiter`
+  (in-memory `ConcurrentHashMap`, per-username lockout: 5 failures → 15 min lock, including
+  correct-password attempts during the lock; keyed by username not IP since it's a single-
+  user app; also takes an injectable `Clock`). `AuthService` (checks username + bcrypt match,
+  tolerates an unconfigured/malformed `password-hash` by catching
+  `IllegalArgumentException` → graceful reject rather than 500). `AuthenticationFailedException`
+  (401, reused for bad-username/bad-password/locked-account uniformly - deliberately no
+  distinction in the response, so a client can't fingerprint *why* a login failed).
+  `JwtAuthFilter extends OncePerRequestFilter`: reads `Authorization: Bearer`, validates,
+  sets `SecurityContextHolder`'s authentication on success; on any `JwtException` (malformed/
+  tampered/expired) just leaves the request unauthenticated rather than throwing - `Security
+  Config`'s rules + entry point turn that into a uniform 401 for protected paths.
+  `SecurityConfig` (`@EnableWebSecurity` implicit via `spring-boot-starter-security`):
+  stateless sessions, CSRF disabled, `/api/auth/login` + `/api/status` permitAll, `/api/**`
+  authenticated, everything else (frontend shell, actuator) permitAll,
+  `addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class)`,
+  `authenticationEntryPoint` writes the same `{"status":"UNAUTHORIZED"}` body used by the
+  login-failure exception handler. **No CORS configuration at all** - not permissive, not
+  restrictive, just absent - because the frontend is always same-origin (served by this
+  backend in prod; via the Vite dev-server proxy in dev, so the browser never makes a
+  cross-origin call even locally). `BackendApplication` excludes
+  `UserDetailsServiceAutoConfiguration` since nothing uses Spring Security's default user-
+  store machinery (pure custom JWT filter) - without this it logs a confusing "generated
+  security password" line every startup. `AuthController`: `POST /api/auth/login`. Bcrypt
+  hash generation: `security.PasswordHashCli` (plain `main()`, not a Spring bean) run via the
+  new `exec-maven-plugin` (`mvn compile exec:java -Dexec.mainClass=...
+  -Dexec.args="<password>"`) - reuses `spring-security-crypto` already on the classpath rather
+  than adding a new dependency or an external tool.
+  **Retrofitting existing tests**: adding `spring-boot-starter-security` means `@WebMvcTest`
+  slices now need the security bean graph to be constructible even when not testing auth,
+  because `JwtAuthFilter` implements `Filter` and `@WebMvcTest` auto-detects `Filter` beans
+  regardless of `@AutoConfigureMockMvc(addFilters = false)` (that setting stops the filter
+  from being *applied*, not from needing to *exist*). Fix applied to all four pre-Part-5
+  `@WebMvcTest` classes: add `@AutoConfigureMockMvc(addFilters = false)` (they test their own
+  controller's logic, not auth) plus `@Import({JwtAuthFilter.class, JwtService.class,
+  ClockConfig.class})` + `@EnableConfigurationProperties(SecurityProperties.class)` so the
+  filter's dependency chain resolves. Also added `src/test/resources/application.yml` with a
+  fixed 32+-byte test secret and a real (CLI-generated, not hand-typed) bcrypt hash for
+  `test-password`, since `security.jwt-secret` being `@NotBlank` means EVERY Spring context in
+  the test suite needs a valid value or the context fails to load - this affects `@SpringBootTest`
+  contexts too, not just slices. New `security.SecurityIntegrationTest` (`@SpringBootTest` +
+  real `@AutoConfigureMockMvc`, no `addFilters=false`) exercises the actual filter chain for
+  the spec's required no-token/bad-token/expired-token/happy-path matrix against `/api/files`
+  (mocked storage-offline, so a `503` - not `401` - proves the request reached the
+  controller), plus the login endpoint itself.
 - **Part 6 — React frontend.** Login → File Browser. Breadcrumbs, folders-first listing with
   icons, human-readable sizes, refresh. Actions: download file/folder-as-zip, chunked upload
   with per-file progress + resume, new folder, rename, delete (confirm; extra confirmation
@@ -281,3 +328,22 @@ Order: Part 1 → Part 1.5 → Part 2 → 3 → 4 → 5 → 6 → 7 → 8.
 - mkdir uses `Files.createDirectories` (parents included) rather than single-level
   `createDirectory`, since a "New Folder" UI action shouldn't fail just because an intermediate
   segment doesn't exist yet — purely additive, no overwrite/delete risk.
+- jjwt (`io.jsonwebtoken`) 0.12.6 chosen for JWT handling over Spring's own OAuth2 resource-
+  server JWT support — this app has one hardcoded HS256 secret and one user, not a real OAuth2
+  issuer/JWKS setup, so jjwt's direct `Jwts.builder()/Jwts.parser()` API is a much closer match
+  to what's actually needed than pulling in the OAuth2 resource server machinery.
+- `LoginRateLimiter` locks out a *username*, not a client IP/address. Reasoning: single-user
+  app, so there's exactly one account worth protecting either way, and IP-keying is trivially
+  bypassed by rotating source addresses while also risking locking out the legitimate user from
+  behind a shared/NAT'd IP. Tradeoff noted, not hidden: an attacker who knows the username
+  `admin` (the default) can repeatedly lock out the real user for 15 minutes at a time - judged
+  acceptable for a personal LAN app where the bigger win is simplicity ("simple in-memory
+  counter" is the literal spec wording).
+- `JwtService` and `LoginRateLimiter` both take an injected `java.time.Clock`
+  (`config.ClockConfig` supplies `Clock.systemUTC()` in production) specifically so token
+  expiry and the 15-minute lockout window could be tested by advancing a fake clock instead of
+  sleeping in tests or (worse) not testing the time-based behavior at all.
+- Login failure responses are uniform across every failure mode (bad username, bad password,
+  active lockout) — deliberately not leaking *why* a login failed, since e.g. a distinct
+  "account locked" response would confirm to an attacker that they're bombarding a real,
+  actively-targeted account.

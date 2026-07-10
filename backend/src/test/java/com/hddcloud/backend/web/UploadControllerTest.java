@@ -9,7 +9,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hddcloud.backend.config.ClockConfig;
+import com.hddcloud.backend.security.JwtAuthFilter;
+import com.hddcloud.backend.security.JwtService;
 import com.hddcloud.backend.security.SafePathResolver;
+import com.hddcloud.backend.security.SecurityProperties;
 import com.hddcloud.backend.storage.StorageRootHolder;
 import com.hddcloud.backend.upload.UploadService;
 import com.hddcloud.backend.upload.UploadSessionStore;
@@ -21,14 +25,24 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 
+/**
+ * addFilters=false: this slice tests upload logic, not auth - see
+ * security.SecurityIntegrationTest for that. JwtAuthFilter still needs to be constructible
+ * (WebMvcTest auto-detects Filter beans regardless of addFilters), hence the extra imports.
+ */
 @WebMvcTest(UploadController.class)
-@Import({SafePathResolver.class, UploadService.class, UploadSessionStore.class})
+@AutoConfigureMockMvc(addFilters = false)
+@Import({SafePathResolver.class, UploadService.class, UploadSessionStore.class,
+        JwtAuthFilter.class, JwtService.class, ClockConfig.class})
+@EnableConfigurationProperties(SecurityProperties.class)
 class UploadControllerTest {
 
     @Autowired

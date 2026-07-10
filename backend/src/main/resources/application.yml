@@ -11,6 +11,16 @@ storage:
   marker-uuid: 00000000-0000-0000-0000-000000000000
   data-folder: CloudData
 
+security:
+  username: admin
+  # bcrypt hash of the login password - see scripts/setup-auth.md to generate one. Never a
+  # plaintext password. Left blank by default so the app still starts (login just always
+  # fails until this is set).
+  password-hash: ${AUTH_PASSWORD_HASH:}
+  # HS256 signing key, 32+ random bytes. See scripts/setup-auth.md to generate one. Startup
+  # fails fast (WeakKeyException) if this is missing or too short - by design.
+  jwt-secret: ${JWT_SECRET:}
+
 management:
   endpoints:
     web:

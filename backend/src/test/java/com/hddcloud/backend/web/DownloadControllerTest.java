@@ -9,7 +9,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.hddcloud.backend.config.ClockConfig;
+import com.hddcloud.backend.security.JwtAuthFilter;
+import com.hddcloud.backend.security.JwtService;
 import com.hddcloud.backend.security.SafePathResolver;
+import com.hddcloud.backend.security.SecurityProperties;
 import com.hddcloud.backend.storage.StorageRootHolder;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -25,6 +29,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.context.annotation.Import;
@@ -40,9 +46,15 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
  * asyncDispatch of the same result) to actually run the streaming body and populate
  * the response. Error paths (offline/not-found/416) throw before a StreamingResponseBody
  * is ever returned, so those stay synchronous and don't need the second phase.
+ *
+ * addFilters=false: this slice tests download/zip logic, not auth - see
+ * security.SecurityIntegrationTest for that. JwtAuthFilter still needs to be constructible
+ * (WebMvcTest auto-detects Filter beans regardless of addFilters), hence the extra imports.
  */
 @WebMvcTest(DownloadController.class)
-@Import(SafePathResolver.class)
+@AutoConfigureMockMvc(addFilters = false)
+@Import({SafePathResolver.class, JwtAuthFilter.class, JwtService.class, ClockConfig.class})
+@EnableConfigurationProperties(SecurityProperties.class)
 class DownloadControllerTest {
 
     @Autowired

@@ -1,0 +1,5 @@
+security:
+  username: test-admin
+  # bcrypt hash of "test-password" - fine to commit, it's only used in tests.
+  password-hash: "$2a$10$b2MHXU4g7e9ITUvNQgpzdeTIKh.13KJXnRWgIOfPqegt6VGU2w3zG"
+  jwt-secret: "test-only-secret-key-at-least-32-bytes-long-for-hmac-sha256"
